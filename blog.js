@@ -12008,6 +12008,25 @@ var BLOG_TREE = [
         ]
       }
     ]
+  },
+  {
+    name: 'cybersecurity',
+    label: 'Cybersecurity',
+    children: [
+      {
+        name: 'linux-fundamentals',
+        label: 'Linux Fundamentals',
+        children: [
+          {
+            name: 'commands',
+            label: 'Commands',
+            children: [
+              { title: '60+ Linux Commands, Explained for Security Work (NetworkChuck companion)', file: 'cybersecurity/linux-fundamentals/commands/networkchuck-60-linux-commands.html', links: [] }
+            ]
+          }
+        ]
+      }
+    ]
   }
 
 ];
@@ -12073,7 +12092,7 @@ function flattenBlogTree(nodes, result) {
         btn.type = 'button';
         btn.title = item.label;
         btn.setAttribute('aria-expanded', 'false');
-        if (directoryPath[0] === 'rl' || directoryPath[0] === 'ml' || directoryPath[0] === 'nlp' || directoryPath[0] === 'llm' || directoryPath[0] === 'dl' || directoryPath[0] === 'rag' || directoryPath[0] === 'speculative-decoding' || directoryPath[0] === 'agentic-harness' || directoryPath[0] === 'search-ranking-and-retrieval' || directoryPath[0] === 'statistics-and-experiment-setup' || directoryPath[0] === 'real-world-codebases') btn.dataset.directory = directoryPath.join('/');
+        if (directoryPath[0] === 'rl' || directoryPath[0] === 'ml' || directoryPath[0] === 'nlp' || directoryPath[0] === 'llm' || directoryPath[0] === 'dl' || directoryPath[0] === 'rag' || directoryPath[0] === 'speculative-decoding' || directoryPath[0] === 'agentic-harness' || directoryPath[0] === 'search-ranking-and-retrieval' || directoryPath[0] === 'statistics-and-experiment-setup' || directoryPath[0] === 'real-world-codebases' || directoryPath[0] === 'cybersecurity') btn.dataset.directory = directoryPath.join('/');
         btn.innerHTML = '<span class="ft-chevron">&#9654;</span>' +
           '<span class="ft-icon ft-folder">&#128193;</span>' +
           '<span class="ft-label">' + item.label + '</span>';
@@ -12100,7 +12119,7 @@ function flattenBlogTree(nodes, result) {
           btn.classList.toggle('open');
           childContainer.classList.toggle('open');
           btn.setAttribute('aria-expanded', btn.classList.contains('open') ? 'true' : 'false');
-          if (!inBlogDir && (directoryPath[0] === 'rl' || directoryPath[0] === 'ml' || directoryPath[0] === 'nlp' || directoryPath[0] === 'llm' || directoryPath[0] === 'dl' || directoryPath[0] === 'rag' || directoryPath[0] === 'speculative-decoding' || directoryPath[0] === 'agentic-harness' || directoryPath[0] === 'search-ranking-and-retrieval' || directoryPath[0] === 'statistics-and-experiment-setup' || directoryPath[0] === 'real-world-codebases') && btn.classList.contains('open')) {
+          if (!inBlogDir && (directoryPath[0] === 'rl' || directoryPath[0] === 'ml' || directoryPath[0] === 'nlp' || directoryPath[0] === 'llm' || directoryPath[0] === 'dl' || directoryPath[0] === 'rag' || directoryPath[0] === 'speculative-decoding' || directoryPath[0] === 'agentic-harness' || directoryPath[0] === 'search-ranking-and-retrieval' || directoryPath[0] === 'statistics-and-experiment-setup' || directoryPath[0] === 'real-world-codebases' || directoryPath[0] === 'cybersecurity') && btn.classList.contains('open')) {
             var categoryId = directoryPath[0] === 'rl' ? 'reinforcement-learning' :
               directoryPath[0] === 'nlp' ? 'natural-language-processing' :
               directoryPath[0] === 'llm' ? 'llm' :
@@ -12110,7 +12129,8 @@ function flattenBlogTree(nodes, result) {
               directoryPath[0] === 'agentic-harness' ? 'agentic-harness' :
               directoryPath[0] === 'search-ranking-and-retrieval' ? 'search-ranking-and-retrieval' :
               directoryPath[0] === 'statistics-and-experiment-setup' ? 'statistics-and-experiment-setup' :
-              directoryPath[0] === 'real-world-codebases' ? 'real-world-codebases' : 'machine-learning';
+              directoryPath[0] === 'real-world-codebases' ? 'real-world-codebases' :
+              directoryPath[0] === 'cybersecurity' ? 'cybersecurity' : 'machine-learning';
             var targetHash = '#' + (directoryPath.length === 1 ? categoryId : 'folder-' + directoryPath.join('--'));
             if (window.location.hash === targetHash) {
               window.dispatchEvent(new Event('hashchange'));
@@ -12251,7 +12271,8 @@ function flattenBlogTree(nodes, result) {
     rl:    { label: 'Reinforcement Learning', blurb: 'Browse popular courses, video companions, and focused PPO, DPO, and GRPO reading paths.' },
     gpu:   { label: 'GPU',   blurb: 'GPU programming and heterogeneous compute: CUDA on NVIDIA and HIP on AMD, kernels, memory, and performance.' },
     'agentic-harness': { label: 'Agentic Harness', blurb: 'Autonomous research harnesses, tool loops, verification, and agentic execution systems.' },
-    'real-world-codebases': { label: 'Real World Codebases', blurb: 'Source-level architectural deep dives into production open-source systems — starting with OpenAI Codex (120+ Rust crates).' }
+    'real-world-codebases': { label: 'Real World Codebases', blurb: 'Source-level architectural deep dives into production open-source systems — starting with OpenAI Codex (120+ Rust crates).' },
+    cybersecurity: { label: 'Cybersecurity', blurb: 'Security foundations from the command line up: Linux fundamentals, attacker techniques mapped to MITRE ATT&amp;CK, and what defenders watch for.' }
   };
 
   /* Build normalised post list: parse series breadcrumb into inner series name + Part tag. */
@@ -12371,7 +12392,7 @@ function flattenBlogTree(nodes, result) {
   catOrder.forEach(function(code) {
     if (!byCategory[code]) return;
     var count = posts.filter(function(p){ return p.category === code; }).length;
-    chipsHost.appendChild(makeChip(code === 'rl' ? 'Reinforcement Learning' : code === 'llm' ? 'LLM' : code === 'rag' ? 'RAG' : code === 'quantization' ? 'Quantization' : code === 'speculative-decoding' ? 'Speculative Decoding' : code === 'agentic-harness' ? 'Agentic Harness' : code === 'search-ranking-and-retrieval' ? 'Search, Ranking & Retrieval' : code === 'statistics-and-experiment-setup' ? 'Statistics & Experiment Setup' : code === 'real-world-codebases' ? 'Real World Codebases' : code, count, false, code));
+    chipsHost.appendChild(makeChip(code === 'rl' ? 'Reinforcement Learning' : code === 'llm' ? 'LLM' : code === 'rag' ? 'RAG' : code === 'quantization' ? 'Quantization' : code === 'speculative-decoding' ? 'Speculative Decoding' : code === 'agentic-harness' ? 'Agentic Harness' : code === 'search-ranking-and-retrieval' ? 'Search, Ranking & Retrieval' : code === 'statistics-and-experiment-setup' ? 'Statistics & Experiment Setup' : code === 'real-world-codebases' ? 'Real World Codebases' : code === 'cybersecurity' ? 'Cybersecurity' : code, count, false, code));
   });
 
   if (statsHost) {
@@ -12402,6 +12423,7 @@ function flattenBlogTree(nodes, result) {
     if (code === 'search-ranking-and-retrieval') catSection.id = 'search-ranking-and-retrieval';
     if (code === 'statistics-and-experiment-setup') catSection.id = 'statistics-and-experiment-setup';
     if (code === 'real-world-codebases') catSection.id = 'real-world-codebases';
+    if (code === 'cybersecurity') catSection.id = 'cybersecurity';
 
     var totalInCat = posts.filter(function(p){ return p.category === code; }).length;
     var header = document.createElement('div');
@@ -12414,7 +12436,7 @@ function flattenBlogTree(nodes, result) {
       '<p class="blog-category-blurb">' + CATEGORY_META[code].blurb + '</p>';
     catSection.appendChild(header);
 
-    if (code === 'rl' || code === 'ml' || code === 'nlp' || code === 'llm' || code === 'dl' || code === 'rag' || code === 'diffusion' || code === 'quantization' || code === 'speculative-decoding' || code === 'agentic-harness' || code === 'search-ranking-and-retrieval' || code === 'statistics-and-experiment-setup' || code === 'real-world-codebases') {
+    if (code === 'rl' || code === 'ml' || code === 'nlp' || code === 'llm' || code === 'dl' || code === 'rag' || code === 'diffusion' || code === 'quantization' || code === 'speculative-decoding' || code === 'agentic-harness' || code === 'search-ranking-and-retrieval' || code === 'statistics-and-experiment-setup' || code === 'real-world-codebases' || code === 'cybersecurity') {
       var categoryTree = BLOG_TREE.filter(function(node) { return node.name === code; })[0];
       categoryTree.children.forEach(function(node) {
         if (node.children) {
@@ -12503,7 +12525,8 @@ function flattenBlogTree(nodes, result) {
       id === 'agentic-harness' || id.indexOf('folder-agentic-harness--') === 0 ? 'agentic-harness' :
       id === 'search-ranking-and-retrieval' || id.indexOf('folder-search-ranking-and-retrieval--') === 0 ? 'search-ranking-and-retrieval' :
       id === 'statistics-and-experiment-setup' || id.indexOf('folder-statistics-and-experiment-setup--') === 0 ? 'statistics-and-experiment-setup' :
-      id === 'real-world-codebases' || id.indexOf('folder-real-world-codebases--') === 0 ? 'real-world-codebases' : '';
+      id === 'real-world-codebases' || id.indexOf('folder-real-world-codebases--') === 0 ? 'real-world-codebases' :
+      id === 'cybersecurity' || id.indexOf('folder-cybersecurity--') === 0 ? 'cybersecurity' : '';
     if (id === 'folder-nlp') id = 'natural-language-processing';
     if (!code) return;
     var target = document.getElementById(id);
