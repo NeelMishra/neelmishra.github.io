@@ -12025,7 +12025,41 @@ var BLOG_TREE = [
             ]
           }
         ]
+      },
+      /* DEFCON-NOTES-TREE:START */
+      {
+        name: 'defcon-notes',
+        label: 'DEF CON Notes',
+        children: [
+          { title: 'Overview: DEF CON Talks by Topic', file: 'cybersecurity/defcon-notes/index.html', links: [] },
+          {
+            name: 'talks-by-topic',
+            label: 'Talks by Topic',
+            children: [
+            { title: 'AI & Machine Learning (229 talks)', file: 'cybersecurity/defcon-notes/topics/ai-machine-learning.html', links: [] },
+            { title: 'Web, API & Application Security (260 talks)', file: 'cybersecurity/defcon-notes/topics/web-api-appsec.html', links: [] },
+            { title: 'Cloud, Identity & Supply Chain (161 talks)', file: 'cybersecurity/defcon-notes/topics/cloud-identity-supply-chain.html', links: [] },
+            { title: 'Exploitation, Reverse Engineering & Malware (312 talks)', file: 'cybersecurity/defcon-notes/topics/exploitation-reversing-malware.html', links: [] },
+            { title: 'Red Team & Offensive Operations (244 talks)', file: 'cybersecurity/defcon-notes/topics/red-team-offensive-ops.html', links: [] },
+            { title: 'Blue Team, DFIR & Threat Intelligence (263 talks)', file: 'cybersecurity/defcon-notes/topics/blue-team-dfir-threat-intel.html', links: [] },
+            { title: 'Networks & Protocols (218 talks)', file: 'cybersecurity/defcon-notes/topics/networks-protocols.html', links: [] },
+            { title: 'Wireless, RF & Telecom (325 talks)', file: 'cybersecurity/defcon-notes/topics/wireless-rf-telecom.html', links: [] },
+            { title: 'Hardware, IoT & Embedded (366 talks)', file: 'cybersecurity/defcon-notes/topics/hardware-iot-embedded.html', links: [] },
+            { title: 'Mobile & Operating Systems (163 talks)', file: 'cybersecurity/defcon-notes/topics/mobile-operating-systems.html', links: [] },
+            { title: 'Cars, Aviation, Space & Maritime (289 talks)', file: 'cybersecurity/defcon-notes/topics/cars-aviation-space-maritime.html', links: [] },
+            { title: 'ICS, OT & Critical Infrastructure (149 talks)', file: 'cybersecurity/defcon-notes/topics/ics-ot-critical-infrastructure.html', links: [] },
+            { title: 'Cryptography, Privacy & Anonymity (327 talks)', file: 'cybersecurity/defcon-notes/topics/cryptography-privacy.html', links: [] },
+            { title: 'Cryptocurrency, Payments & Fraud (164 talks)', file: 'cybersecurity/defcon-notes/topics/cryptocurrency-payments-fraud.html', links: [] },
+            { title: 'OSINT, Social Engineering & Influence (245 talks)', file: 'cybersecurity/defcon-notes/topics/osint-social-engineering.html', links: [] },
+            { title: 'Physical Security & Lockpicking (145 talks)', file: 'cybersecurity/defcon-notes/topics/physical-security-lockpicking.html', links: [] },
+            { title: 'Biohacking & Medical Devices (157 talks)', file: 'cybersecurity/defcon-notes/topics/biohacking-medical-devices.html', links: [] },
+            { title: 'Policy, Law, Elections & Society (454 talks)', file: 'cybersecurity/defcon-notes/topics/policy-law-elections.html', links: [] },
+            { title: 'Careers, Community & Culture (506 talks)', file: 'cybersecurity/defcon-notes/topics/careers-community-culture.html', links: [] }
+            ]
+          }
+        ]
       }
+      /* DEFCON-NOTES-TREE:END */
     ]
   }
 
