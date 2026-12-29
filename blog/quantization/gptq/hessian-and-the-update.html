@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Derive GPTQ's constrained quantization update from exact linear-layer squared error, check a three-weight example, and downdate the inverse for remaining weights.">
+<title>GPTQ: derive and check the Hessian update | Neel Mishra</title>
+<link rel="canonical" href="https://neelmishra.github.io/blog/quantization/gptq/hessian-and-the-update.html">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&amp;family=Playfair+Display:wght@400;500;600;700&amp;family=Syne:wght@600;700;800&amp;display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../../styles.css"><link rel="stylesheet" href="../../../blog.css"><link rel="stylesheet" href="../../../learning-notes.css"><link rel="stylesheet" href="../quantization.css?v=quant-plain-20261009">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script><script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script><script defer src="../../../learning-notes.js"></script>
+</head>
+<body>
+<header class="site-header"><a class="brand" href="../../../index.html">Neel Mishra</a><nav class="nav-links" aria-label="Primary"><a href="../../../index.html">Home</a><a href="../../../experience.html">Experience</a><a href="../../../projects.html">Projects</a><a class="active" href="../../../blog.html">Blog</a><a href="../../../index.html#contact">Contact</a></nav></header>
+<div class="blog-post-layout" data-mobile-sidebar><aside class="blog-sidebar"><nav class="blog-nav" aria-label="Blog explorer"></nav><div class="toc-section"><h4>Table of contents</h4><ul></ul></div></aside>
+<article class="blog-post-content learning-note">
+<a class="back-to-blog" href="../../../blog.html">&larr; All posts</a>
+<div class="post-series-nav"><a href="../../../blog.html">Quantization</a><span>&middot;</span><a href="index.html">GPTQ</a><span>&middot; Part 2</span></div>
+<h1>GPTQ: derive and check the Hessian update</h1><p class="post-meta">October 2026 &middot; 8 min read</p>
+<p>The question is precise: if one weight must land on a grid point, how should the remaining weights move to keep the outputs as close as possible? We will solve that constrained least-squares problem, check it with numbers, then prepare the next step.</p>
+
+<h2 id="layout">One layer, two ways to arrange the samples</h2>
+<p>Use $A$ for a calibration table with $n$ samples as rows and $d$ input features as columns. The weight matrix $W$ has $m$ output rows and $d$ input columns. $Y$ is the output table, with one row per sample. These are the shapes used by PyTorch <code>nn.Linear</code>:</p>
+<div class="note-equation">$$A\in\mathbb R^{n\times d},\qquad
+ W\in\mathbb R^{m\times d},\qquad Y=AW^{\mathsf T}\in\mathbb R^{n\times m}.$$</div>
+<p>Each output row of $W$ defines a separate reconstruction problem. Write that row as a length-$d$ column vector $w$ and its quantized perturbation as $\delta=\widehat w-w\in\mathbb R^d$. Since the output change is $A\delta$, the squared reconstruction error for that channel is the quadratic form $E(\delta)=\lVert A\delta\rVert_2^2=\delta^{\mathsf T}(A^{\mathsf T}A)\delta$. Differentiating twice with respect to $\delta$ yields the gradient and the $d\times d$ Hessian matrix $H$:</p>
+<div class="note-equation">$$\nabla_\delta E(\delta)=\frac{\partial\lVert A\delta\rVert_2^2}{\partial\delta}=2A^{\mathsf T}A\delta,\qquad H=\nabla_\delta^2 E(\delta)=\frac{\partial^2\lVert A\delta\rVert_2^2}{\partial\delta\,\partial\delta^{\mathsf T}}=2A^{\mathsf T}A.$$</div>
+<p>The paper instead puts samples in columns. Set $X=A^{\mathsf T}$, with shape $d\times n$. Its left-multiplied output is the transpose of our output table. The Hessian $H$ is the $d\times d$ second-derivative matrix of one output channel's squared reconstruction error:</p>
+<div class="note-equation">$$WX=WA^{\mathsf T}=Y^{\mathsf T},\qquad
+ H=2A^{\mathsf T}A=2XX^{\mathsf T}\in\mathbb R^{d\times d},\qquad H_{ij}=2\sum_{s=1}^{n}A_{s,i}A_{s,j}.$$</div>
+<p>Both products for $H$ describe input-feature correlations (<mark>depending only on the calibration inputs, never on the weights of a specific row</mark>). Computing $2AA^{\mathsf T}$ instead would give an $n\times n$ sample-correlation matrix, not the weight-coordinate Hessian.</p>
+<p>The authors' <code>add_batch</code> transposes linear inputs before accumulating <code>inp @ inp.T</code>. It also normalizes its accumulation by the number of calibration examples seen. Below we use the unnormalized sum $H=2A^{\mathsf T}A$ so the numerical costs are easy to check.</p>
+
+<h2 id="why-hessian">The quadratic is exact here</h2>
+<p>GPTQ updates the weight vector $w \in \mathbb{R}^d$ in place, one column at a time. Let $y = Aw^{(0)} \in \mathbb{R}^n$ denote the original full-precision output target before any rounding, and let $w$ denote the current working weights (starting at $w = w^{(0)}$):</p>
+<ul>
+<li><strong>Output residual $r = Aw - y \in \mathbb{R}^n$:</strong> how far the current output $Aw$ has drifted from the original target $y$ across all $n$ calibration tokens.</li>
+<li><strong>Reconstruction cost $C(w) = \lVert Aw - y\rVert_2^2 = r^{\mathsf T}r$:</strong> the current sum of squared output errors.</li>
+</ul>
+<p>Let $F \subseteq \{1, \dots, d\}$ be the index set of <strong>unfixed (free) input columns</strong> that have not been quantized yet. At a single step, we write the updated weights as $w + \delta$ rather than the final quantized vector $\widehat w$: one step only snaps a single coordinate $q \in F$ onto the grid while nudging the other free weights in $F$ to continuous floating-point values, so $w + \delta$ is an intermediate working vector ($w \leftarrow w + \delta$) with $w$ fixed and $\delta$ as the step variable. Because already-quantized coordinates outside $F$ are frozen ($\delta_i = 0$ for $i \notin F$), the output change $A\delta$ depends only on the $|F|$ free columns:</p>
+<div class="note-equation">$$A\delta = A_F \delta_F, \qquad A_F \in \mathbb{R}^{n \times |F|}, \quad \delta_F \in \mathbb{R}^{|F|},$$</div>
+<p>where $A_F$ slices the free columns of $A$ and $\delta_F$ stacks the changes to those free weights. Substituting $A(w+\delta) - y = (Aw - y) + A\delta = r + A_F\delta_F$ into $C(w+\delta)$ and expanding the square step by step gives:</p>
+<div class="note-equation">$$\begin{aligned}
+C(w+\delta) &= \lVert r + A_F\delta_F \rVert_2^2 = (r + A_F\delta_F)^{\mathsf T}(r + A_F\delta_F) \\
+&= \underbrace{r^{\mathsf T}r}_{C(w)} + r^{\mathsf T}A_F\delta_F + \delta_F^{\mathsf T}A_F^{\mathsf T}r + \delta_F^{\mathsf T}(A_F^{\mathsf T}A_F)\delta_F \\
+&= C(w) + 2r^{\mathsf T}A_F\delta_F + \delta_F^{\mathsf T}(A_F^{\mathsf T}A_F)\delta_F,
+\end{aligned}$$</div>
+<p>since the scalar $r^{\mathsf T}A_F\delta_F$ equals its own transpose $\delta_F^{\mathsf T}A_F^{\mathsf T}r$. Defining the restricted $|F|\times|F|$ Hessian on the free coordinates as $H_F = 2A_F^{\mathsf T}A_F$ (so $A_F^{\mathsf T}A_F = \tfrac12 H_F$) and subtracting $C(w)$ yields:</p>
+<div class="note-equation">$$C(w+\delta)-C(w)
+ =2r^{\mathsf T}A_F\delta_F+\frac12\delta_F^{\mathsf T}H_F\delta_F,
+ \qquad H_F=2A_F^{\mathsf T}A_F \in \mathbb{R}^{|F|\times|F|}.$$</div>
+<p>No higher-order Taylor remainder was dropped: because $Aw$ is linear in $w$, the squared error $C(w+\delta)$ is an <strong>exact quadratic</strong> in $\delta_F$.</p>
+<p>Furthermore, the linear term $2r^{\mathsf T}A_F\delta_F$ vanishes at the start of every step:</p>
+<ul>
+<li><strong>On Step 1 ($w = w^{(0)}$):</strong> no weight has been rounded yet, so $r = Aw^{(0)} - y = 0$ and $2r^{\mathsf T}A_F\delta_F = 0$.</li>
+<li><strong>On every subsequent step:</strong> even though $r \ne 0$, the previous step chose the free weights $w_F$ to minimize $C(w) = \lVert Aw - y\rVert_2^2 = r^{\mathsf T}r$ over all remaining free coordinates $F$. Splitting $Aw = A_{F^c}w_{F^c} + A_F w_F$ puts $r = A_{F^c}w_{F^c} + A_F w_F - y$ (so the Jacobian of $r$ with respect to $w_F$ is $\frac{\partial r}{\partial w_F} = A_F$), and applying the chain rule to $C(w) = r^{\mathsf T}r$ at that minimum gives:
+<div class="note-equation">$$\frac{\partial C(w)}{\partial w_F} = \left(\frac{\partial r}{\partial w_F}\right)^{\!\mathsf T}\frac{\partial (r^{\mathsf T}r)}{\partial r} = A_F^{\mathsf T}(2r) = 2A_F^{\mathsf T}r = 0 \quad \Longrightarrow \quad r^{\mathsf T}A_F = 0^{\mathsf T}.$$</div>
+Geometrically, the residual $r$ from earlier roundings is already orthogonal to the column space of the remaining free features $A_F$.</li>
+</ul>
+<p>With $2r^{\mathsf T}A_F\delta_F = 0$, the <em>incremental</em> squared error added by rounding the next column in $F$ and compensating the rest of $F$ simplifies to a pure quadratic form:</p>
+<div class="note-equation">$$\Delta C(\delta_F) = C(w+\delta) - C(w) = \frac12\delta_F^{\mathsf T}H_F\delta_F.$$</div>
+<p><strong>How does $\Delta C(\delta_F) = \frac12\delta_F^{\mathsf T}H_F\delta_F$ differ from the full-matrix $E(\delta) = \delta^{\mathsf T}(A^{\mathsf T}A)\delta = \frac12\delta^{\mathsf T}H\delta$ in <a href="#layout">Section 1</a>?</strong></p>
+<ul>
+<li><strong>Full-matrix $E(\delta) = \frac12\delta^{\mathsf T}H\delta$ ($d \times d$):</strong> measures the <em>total</em> error starting from the original unquantized weights $w^{(0)}$ (where $r = 0$) when all $d$ columns are free to move at once.</li>
+<li><strong>Stepwise $\Delta C(\delta_F) = \frac12\delta_F^{\mathsf T}H_F\delta_F$ ($|F| \times |F|$):</strong> measures the <em>extra error added at step $k$</em> when some columns outside $F$ are already frozen ($r \ne 0$) and only the $|F|$ remaining columns can move. Because $r^{\mathsf T}A_F = 0^{\mathsf T}$ kills the cross-term $2r^{\mathsf T}A_F\delta_F$, past rounding errors in $r$ do not leak into the current step&mdash;so step $k$ has the <strong>exact same pure quadratic form</strong>, just restricted to the $|F| \times |F|$ submatrix $H_F = 2A_F^{\mathsf T}A_F$.</li>
+</ul>
+
+<h2 id="obs">Derive the quantization constraint</h2>
+<p>Choose an unfixed column index $q\in F$. Its rounded grid value is $\operatorname{quant}(w_q)$, so its rounding discrepancy is $a = w_q - \operatorname{quant}(w_q)$ and coordinate $q$ must change by $\delta_q = \operatorname{quant}(w_q) - w_q = -a$.</p>
+<p>Define $e_q$ as a length-$|F|$ vector with 1 at the position of column $q$ and 0 elsewhere. It selects that coordinate. The constrained problem is:</p>
+<div class="note-equation">$$\min_{\delta_F}\frac12\delta_F^{\mathsf T}H_F\delta_F
+ \quad\text{subject to}\quad e_q^{\mathsf T}\delta_F+a=0.$$</div>
+<p>The constraint says $w_q+\delta_q=\operatorname{quant}(w_q)$. All other entries of $\delta_F$ can vary. For now assume $H_F$ is positive definite, so its inverse exists; <a href="fixed-order-cholesky.html#cholesky">Part 3</a> handles damping when the inputs make it poorly conditioned.</p>
+<p>Introduce a scalar multiplier $\mu$ to enforce this one constraint. The Lagrangian is the quadratic plus the multiplier times the constraint residual:</p>
+<div class="note-equation">$$\mathcal L(\delta_F,\mu)=
+ \frac12\delta_F^{\mathsf T}H_F\delta_F+
+ \mu(e_q^{\mathsf T}\delta_F+a).$$</div>
+<p>Setting both derivatives to zero will give a minimum that lands exactly on the grid.</p>
+
+<h3 id="obs-derivatives">Two derivatives determine the correction</h3>
+<p>Because $H_F$ is symmetric, differentiating the quadratic gives $H_F\delta_F$. The factor $\tfrac12$ cancels the two equal contributions from the left and right copies of $\delta_F$. Differentiating with respect to $\mu$ gives the constraint itself:</p>
+<div class="note-equation">$$\frac{\partial\mathcal L}{\partial\delta_F}
+ =H_F\delta_F+\mu e_q=0,\qquad
+ \frac{\partial\mathcal L}{\partial\mu}=e_q^{\mathsf T}\delta_F+a=0.$$</div>
+<p>Write $G_F = H_F^{-1}$ for the inverse of the active Hessian. Left-multiplying the first equation $H_F\delta_F = -\mu e_q$ by $G_F$ isolates $\delta_F = -\mu G_F e_q$.</p>
+<p>To see what $G_F e_q$ means without index clutter, picture $3$ free weights and pick the middle coordinate $q=1$ (so $e_1 = [0, 1, 0]^{\mathsf T}$). Multiplying $G_F$ by $e_1$ simply picks out <strong>column $1$ of $G_F$</strong>:</p>
+<div class="note-equation">$$\underbrace{\begin{bmatrix} G_{00} &amp; \mathbf{G_{01}} &amp; G_{02} \\ G_{10} &amp; \mathbf{G_{11}} &amp; G_{12} \\ G_{20} &amp; \mathbf{G_{21}} &amp; G_{22} \end{bmatrix}}_{G_F}
+\underbrace{\begin{bmatrix} 0 \\ \mathbf{1} \\ 0 \end{bmatrix}}_{e_1}
+= \underbrace{\begin{bmatrix} \mathbf{G_{01}} \\ \mathbf{G_{11}} \\ \mathbf{G_{21}} \end{bmatrix}}_{\text{column } 1\text{ of } G_F = (G_F)_{:,1}}.$$</div>
+<p>Why is column $q$ of $G_F$ the exact <strong>direction of compensation</strong>? Because $H_F$ and $G_F$ are inverses ($H_F G_F = I$), multiplying $H_F$ by each column of $G_F$ produces the matching column of the identity matrix:</p>
+<div class="note-equation">$$H_F
+\begin{bmatrix} G_{00} &amp; \mathbf{G_{01}} &amp; G_{02} \\ G_{10} &amp; \mathbf{G_{11}} &amp; G_{12} \\ G_{20} &amp; \mathbf{G_{21}} &amp; G_{22} \end{bmatrix}
+=
+\begin{bmatrix} 1 &amp; \mathbf{0} &amp; 0 \\ 0 &amp; \mathbf{1} &amp; 0 \\ 0 &amp; \mathbf{0} &amp; 1 \end{bmatrix}
+\quad\Longrightarrow\quad
+H_F \begin{bmatrix} \mathbf{G_{01}} \\ \mathbf{G_{11}} \\ \mathbf{G_{21}} \end{bmatrix}
+= \begin{bmatrix} \mathbf{0} \\ \mathbf{1} \\ \mathbf{0} \end{bmatrix} = e_1.$$</div>
+<p>Since the gradient of the step error $\Delta C(\delta_F) = \frac12\delta_F^{\mathsf T}H_F\delta_F$ is $\nabla_{\delta_F}\Delta C = H_F\delta_F$, plugging in $\delta_F = -\mu G_F e_q$ and using $H_F G_F = I$ gives:</p>
+<div class="note-equation">$$\nabla_{\delta_F}\Delta C = H_F\delta_F = -\mu(H_F G_F)e_q = -\mu e_q \quad\Longrightarrow\quad \frac{\partial\Delta C}{\partial\delta_j} = (H_F\delta_F)_j = \begin{cases} 0 &amp; \text{for all unconstrained } j \ne q, \\ -\mu &amp; \text{on the pinned coordinate } j = q. \end{cases}$$</div>
+<p>Moving the weights along column $q$ of $G_F$ keeps the error gradient $H_F\delta_F$ at $0$ on every unconstrained weight ($j \ne q$)&mdash;so no further tweak to any free weight $j \ne q$ can reduce the error&mdash;and non-zero only on the constrained weight $q$.</p>
+<p>Next, substitute $\delta_F = -\mu G_F e_q$ into the second equation ($e_q^{\mathsf T}\delta_F + a = 0$) to find the scalar $\mu$. Left-multiplying column $q$ by the row vector $e_q^{\mathsf T}$ picks out its $q$-th entry—the <strong>diagonal entry $(G_F)_{qq}$</strong>:</p>
+<div class="note-equation">$$e_1^{\mathsf T}(G_F e_1)
+= \begin{bmatrix} 0 &amp; \mathbf{1} &amp; 0 \end{bmatrix}
+\begin{bmatrix} G_{01} \\ \mathbf{G_{11}} \\ G_{21} \end{bmatrix}
+= \mathbf{G_{11}},
+\qquad
+-\mu(G_F)_{qq} + a = 0
+\;\Longrightarrow\;
+\mu = \frac{a}{(G_F)_{qq}}.$$</div>
+<p>Plugging $\mu = \frac{a}{(G_F)_{qq}}$ back into $\delta_F = -\mu G_F e_q$ gives the closed-form GPTQ update:</p>
+<div class="note-equation">$$\delta_F = -\frac{a}{(G_F)_{qq}}(G_F)_{:,q}
+\qquad\text{(for } q=1\text{: }\;
+\begin{bmatrix} \delta_0 \\ \delta_1 \\ \delta_2 \end{bmatrix}
+= -\frac{a}{G_{11}}
+\begin{bmatrix} G_{01} \\ G_{11} \\ G_{21} \end{bmatrix}\text{)}.$$</div>
+<p>Check what happens on each coordinate of $\delta_F$:</p>
+<ul>
+<li><strong>On the rounded coordinate $q$:</strong> the $q$-th entry of $(G_F)_{:,q}$ is $(G_F)_{qq}$, which cancels the denominator $(G_F)_{qq}$ and gives $\delta_q = -a = \operatorname{quant}(w_q) - w_q$, landing $w_q + \delta_q = \operatorname{quant}(w_q)$ on the grid. (The formula already includes the snap on coordinate $q$; do not snap $w_q$ first and then add $\delta_q$ again.)</li>
+<li><strong>On every other free coordinate $j \in F \setminus \{q\}$:</strong> the weight shifts by $\delta_j = -a\frac{(G_F)_{jq}}{(G_F)_{qq}}$, compensating for the output error caused by snapping $w_q$.</li>
+</ul>
+<p>Finally, substituting $\delta_F = -\frac{a}{(G_F)_{qq}}G_F e_q$ back into the quadratic objective $\Delta C_q = \frac12\delta_F^{\mathsf T}H_F\delta_F$ (and using $G_F^{\mathsf T} = G_F$ and $G_F H_F G_F = H_F^{-1}H_F G_F = G_F$) gives the exact incremental error after compensation:</p>
+<div class="note-equation">$$\Delta C_q
+ =\frac12\frac{a^2}{(G_F)_{qq}^2}
+ e_q^{\mathsf T}\underbrace{G_FH_FG_F}_{G_F}e_q
+ =\frac12\frac{a^2}{(G_F)_{qq}^2}(G_F)_{qq}
+ =\frac12\frac{a^2}{(G_F)_{qq}}.$$</div>
+
+<h2 id="from-prune-to-grid">A grid target; zero is only a special case</h2>
+<p>Suppose our quantization grid of allowed low-bit values is $\mathcal{G} = \{-1.0, -0.5, 0, 0.5, 1.0\}$ and the current weight is $w_1 = -0.85$. Its <strong>nearest grid point</strong> is simply the closest allowed number on that list ($\operatorname{quant}(w_1) = -1.0$, at distance $0.15$, rather than $-0.5$, at distance $0.35$).</p>
+<p>Since GPTQ adjusts the other weights to compensate, could picking a <em>farther</em> grid value $g \in \mathcal{G}$ (like $-0.5$) ever end up with less compensated error than picking the closest one ($\operatorname{quant}(w_q) = -1.0$)? Write $\Delta C_q$ as a function of any candidate grid value $g \in \mathcal{G}$ (with discrepancy $a = w_q - g$):</p>
+<div class="note-equation">$$\Delta C_q(g) = \frac12\frac{(w_q - g)^2}{(G_F)_{qq}}
+\quad\Longrightarrow\quad
+\operatorname*{argmin}_{g \in \mathcal{G}}\;\Delta C_q(g)
+= \operatorname*{argmin}_{g \in \mathcal{G}}\;(w_q - g)^2
+= \operatorname{quant}(w_q).$$</div>
+<p>For a given column $q$, the denominator $(G_F)_{qq} &gt; 0$ is fixed by the calibration inputs—it stays the same whether you test $-1.0$ or $-0.5$. Only the numerator $(w_q - g)^2$ changes ($0.15^2$ vs. $0.35^2$). That gives two practical rules:</p>
+<ul>
+<li><strong>Always round $w_q$ to its closest allowed grid value $\operatorname{quant}(w_q)$:</strong> compensation never makes a farther grid point better (and values outside the grid's range clip to the nearest endpoint, such as $1.20 \to 1.0$).</li>
+<li><strong>Round the <em>current</em> weight $w_q$, not the original $w_q^{(0)}$:</strong> because earlier steps already added compensation $\delta_q$ to $w_q$, $\operatorname{quant}(w_q)$ rounds the updated working weight, which can land on a different grid point than the initial unquantized weight $w_q^{(0)}$ would have.</li>
+</ul>
+<details class="note-check"><summary>The optional pruning connection: Optimal Brain Surgeon ($\operatorname{quant}(w_q) = 0$)</summary>
+<p>GPTQ's update formula originally came from <strong>network pruning</strong>—specifically <strong>Optimal Brain Surgeon (OBS)</strong>, which deletes a weight by forcing it to <strong>zero</strong> instead of rounding it to a grid point:</p>
+<ul>
+<li><strong>Quantization (OBQ / GPTQ):</strong> snaps $w_q$ to the nearest grid point $\operatorname{quant}(w_q)$, so the discrepancy to remove is $a = w_q - \operatorname{quant}(w_q)$ (and $\delta_q = -a = \operatorname{quant}(w_q) - w_q$).</li>
+<li><strong>Pruning (OBS):</strong> forces $w_q$ all the way to $0$ (so $w_q + \delta_q = 0$, meaning $\delta_q = -w_q$ and $a = w_q$).</li>
+</ul>
+<p>Comparing the four quantization equations ($a = w_q - \operatorname{quant}(w_q)$) directly against the OBS pruning equations ($a = w_q$) shows the exact substitution:</p>
+<div class="note-equation">$$\begin{aligned}
+\text{\textbf{Quantization ($a = w_q - \operatorname{quant}(w_q)$):}}\quad &amp;
+e_q^{\mathsf T}\delta_F + a = 0,\qquad
+\mu = \frac{a}{(G_F)_{qq}},\qquad
+\delta_F = -\frac{a}{(G_F)_{qq}}(G_F)_{:,q},\qquad
+\Delta C_q = \frac12\frac{a^2}{(G_F)_{qq}}, \\[0.6em]
+\text{\textbf{OBS Pruning ($a = w_q$):}}\quad &amp;
+e_q^{\mathsf T}\delta_F + w_q = 0,\qquad
+\mu = \frac{w_q}{(G_F)_{qq}},\qquad
+\delta_F = -\frac{w_q}{(G_F)_{qq}}(G_F)_{:,q},\qquad
+\Delta C_q = \frac12\frac{w_q^2}{(G_F)_{qq}}.
+\end{aligned}$$</div>
+<p>While the original 1993 OBS paper derived this on the full network training loss using a second-order Taylor approximation near a local minimum, our layer-output reconstruction cost $C(w) = \lVert Aw - y\rVert_2^2$ is already an exact quadratic—so quantization simply generalizes OBS from $0$ to any grid target $\operatorname{quant}(w_q)$.</p>
+</details>
+
+<h2 id="formulas">Greedy OBQ chooses a column; GPTQ fixes the order</h2>
+<p>The formulas above tell us how to compensate the remaining weights <em>once a column $q \in F$ is chosen</em>. But <strong>which free column $q \in F$ should we quantize next, and why does that choice determine whether we have to recompute $G_F = H_F^{-1}$ for every row?</strong></p>
+<p>At Step $0$ (before any column is quantized), all $m$ output rows start with the <strong>exact same</strong> full $d\times d$ Hessian $H = 2A^{\mathsf T}A$ because $H$ depends only on the calibration inputs $A$. What happens next depends on whether rows pick columns greedily or follow a shared order (picture $d = 3$ columns $\{0, 1, 2\}$):</p>
+<ul>
+<li><strong>Greedy OBQ (different column order per row $\implies$ $m$ different submatrices $H_F$ to invert):</strong> within a single row $w$, OBQ scores every remaining column $q \in F$ by its compensated error (dropping the $\tfrac12$ factor) and picks the smallest:
+<div class="note-equation">$$S_q=\frac{(w_q-\operatorname{quant}(w_q))^2}{(G_F)_{qq}},
+ \qquad q_{\mathrm{OBQ}}=\operatorname*{argmin}_{q\in F}\;S_q.$$</div>
+Because the numerator $(w_q - \operatorname{quant}(w_q))^2$ depends on that specific row's weights, different rows eliminate different columns first—and <strong>deleting different rows/columns from $H$ leaves different submatrices $H_F$</strong>:
+<div class="note-equation">$$\begin{aligned}
+\text{\textbf{Row 0 picks $q = 1$ first}} \;\;(\implies F_0 = \{0, 2\}):\quad &amp;
+H_{F_0} = \begin{bmatrix} H_{00} &amp; H_{02} \\ H_{20} &amp; H_{22} \end{bmatrix}
+\;\Longrightarrow\; G_{F_0} = (H_{F_0})^{-1}, \\[0.4em]
+\text{\textbf{Row 1 picks $q = 2$ first}} \;\;(\implies F_1 = \{0, 1\}):\quad &amp;
+H_{F_1} = \begin{bmatrix} H_{00} &amp; H_{01} \\ H_{10} &amp; H_{11} \end{bmatrix}
+\;\Longrightarrow\; G_{F_1} = (H_{F_1})^{-1} \ne G_{F_0}.
+\end{aligned}$$</div>
+Even though $H$ itself never depended on the weights, <em>which slice $H_F$ remains active</em> now differs in every row, forcing OBQ to compute and update a separate inverse $G_F = H_F^{-1}$ for each of the $m$ rows ($O(md^3)$ work).</li>
+<li><strong>GPTQ (same fixed column order for every row $\implies$ one shared $H_F$ and $G_F$ at every step):</strong> GPTQ skips the greedy search and quantizes columns in the same predetermined order (e.g., $q = 0 \to 1 \to 2$) across all $m$ rows together. When every row freezes $q = 0$ on Step $0$, every row deletes row $0$ and column $0$ from $H$, leaving the <strong>exact same remaining submatrix $H_F$ and inverse $G_F = H_F^{-1}$</strong> for all $m$ rows:
+<div class="note-equation">$$\text{\textbf{All $m$ rows drop $q = 0$}} \;\;(\implies F = \{1, 2\}):\quad
+H_F = \begin{bmatrix} H_{11} &amp; H_{12} \\ H_{21} &amp; H_{22} \end{bmatrix},
+\qquad
+G_F = (H_F)^{-1} \;\;\text{(computed once for all $m$ rows)}.$$</div>
+At step $q$, row $i$'s update only differs by its own scalar rounding error $a_i = w_{i,q} - \operatorname{quant}(w_{i,q})$, which scales the <strong>single shared direction</strong> from $G_F$:
+<div class="note-equation">$$\delta_F^{(\text{row } i)}
+= -\underbrace{\bigl(w_{i,q} - \operatorname{quant}(w_{i,q})\bigr)}_{\text{row } i\text{'s own scalar error } a_i}
+\;\cdot\;
+\underbrace{\frac{(G_F)_{:,q}}{(G_F)_{qq}}}_{\text{same inverse column for all } m \text{ rows}}.$$</div>
+Thus the sequence of reduced inverses $G_{\{0,1,2\}} \to G_{\{1,2\}} \to G_{\{2\}}$ is computed <strong>once per layer</strong> in $O(d^3)$ instead of $m$ times.</li>
+</ul>
+<p class="note-small"><em>Convention note (sum vs. mean):</em> under $H = 2A^{\mathsf T}A$, the score $S_q = 2\Delta C_q$ is twice the extra <em>sum</em> of squared output errors across the $n$ tokens (so the extra mean squared error is $\Delta C_q / n = S_q / (2n)$). Dividing $H$ by $n$ multiplies $G_F = H_F^{-1}$ by $n$, which cancels out in the ratio $\frac{(G_F)_{:,q}}{(G_F)_{qq}}$ and leaves the weight update $\delta_F$ unchanged.</p>
+
+<h2 id="eliminate">Remove a fixed coordinate without inverting again</h2>
+<p>Once column $q$ has been snapped to the grid and compensated, its weight is <strong>frozen</strong> for the rest of the algorithm ($\delta_q = 0$ on all later steps). Let $R = F \setminus \{q\}$ be the remaining $|R| = |F| - 1$ free columns. On the next step, the active Hessian is the submatrix $H_{R,R}$ (formed by deleting row $q$ and column $q$ from $H_F$), so we need its inverse:</p>
+<div class="note-equation">$$G_R = (H_{R,R})^{-1} \in \mathbb{R}^{|R| \times |R|}.$$</div>
+<p><strong>Why can't we just delete row $q$ and column $q$ from $G_F = H_F^{-1}$?</strong> Because the submatrix of an inverse is not the inverse of the submatrix ($G_{R,R} \ne (H_{R,R})^{-1}$): $G_{R,R}$ still includes the effect of allowing coordinate $q$ to move.</p>
+<p>To derive $(H_{R,R})^{-1}$ for <strong>any dimension $|F|$</strong> (say $|F| = 4096$, where $R = F\setminus\{q\}$ holds all $|R| = |F|-1 = 4095$ other free coordinates), partition the $|F|\times|F|$ matrices $H_F$ and $G_F = H_F^{-1}$ into two groups—all $|R|$ remaining coordinates vs. the single coordinate $q$ being fixed:</p>
+<div class="note-equation">$$H_F =
+\begin{bmatrix}
+\underbrace{H_{R,R}}_{|R|\times |R|} &amp; \underbrace{H_{R,q}}_{|R|\times 1} \\[0.9em]
+\underbrace{H_{q,R}}_{1\times |R|} &amp; \underbrace{H_{qq}}_{1\times 1}
+\end{bmatrix},
+\qquad
+G_F = H_F^{-1} =
+\begin{bmatrix}
+\underbrace{G_{R,R}}_{|R|\times |R|} &amp; \underbrace{G_{R,q}}_{|R|\times 1} \\[0.9em]
+\underbrace{G_{q,R}}_{1\times |R|} &amp; \underbrace{G_{qq}}_{1\times 1}
+\end{bmatrix}.$$</div>
+<p>This is an $|F|\times |F|$ block matrix, not a $2\times 2$ matrix: $G_{R,R}$ contains <strong>all $|R|\times |R|$ remaining rows and columns</strong>, $G_{R,q}$ is a length-$|R|$ column vector, $G_{q,R}$ is a length-$|R|$ row vector, and only $G_{qq}$ is a $1\times 1$ scalar. (Moving $q$ to the last row/column is just for visual grouping; the entrywise result below works regardless of where $q$ sits.)</p>
+<p>Since $G_F H_F = I_{|F|}$, multiply $G_F$ by the first $|F|\times |R|$ block-column of $H_F$:</p>
+<div class="note-equation">$$\begin{bmatrix} G_{R,R} &amp; G_{R,q} \\[0.3em] G_{q,R} &amp; G_{qq} \end{bmatrix}
+\begin{bmatrix} H_{R,R} \\[0.3em] H_{q,R} \end{bmatrix}
+=
+\begin{bmatrix} I_{|R|} \\[0.3em] 0_{1\times |R|} \end{bmatrix}
+\quad\Longrightarrow\quad
+\left\{
+\begin{aligned}
+\text{(1)}\quad &amp; G_{R,R} H_{R,R} + G_{R,q} H_{q,R} = I_{|R|}\quad (|R|\times |R|), \\[0.3em]
+\text{(2)}\quad &amp; G_{q,R} H_{R,R} + G_{qq} H_{q,R} = 0_{1\times |R|}\quad (1\times |R|).
+\end{aligned}
+\right.$$</div>
+<p>Solve equation (2) for the $1\times |R|$ row vector $H_{q,R}$ by dividing by the scalar pivot $G_{qq}$:</p>
+<div class="note-equation">$$H_{q,R} = -\frac{1}{G_{qq}} G_{q,R} H_{R,R}.$$</div>
+<p>Substitute that expression for $H_{q,R}$ into equation (1) and factor $H_{R,R}$ out on the right:</p>
+<div class="note-equation">$$G_{R,R} H_{R,R} - \frac{G_{R,q} G_{q,R}}{G_{qq}} H_{R,R} = I_{|R|}
+\quad\Longrightarrow\quad
+\Bigl(G_{R,R} - \frac{G_{R,q} G_{q,R}}{G_{qq}}\Bigr) H_{R,R} = I_{|R|}.$$</div>
+<p>Because multiplying the $|R|\times |R|$ matrix $H_{R,R}$ by the bracketed matrix gives $I_{|R|}$, that bracketed matrix is the exact $|R|\times |R|$ inverse $G_R = (H_{R,R})^{-1}$ for all remaining coordinates $R = \{r_1, r_2, \dots, r_{|R|}\}$:</p>
+<div class="note-equation">$$\underbrace{G_{\mathrm{next}}}_{|R|\times |R|}
+= (H_{R,R})^{-1}
+= \underbrace{G_{R,R}}_{|R|\times |R|}
+- \frac{1}{\underbrace{G_{qq}}_{1\times 1}}
+\underbrace{\begin{bmatrix} G_{r_1,q} \\ G_{r_2,q} \\ \vdots \\ G_{r_{|R|},q} \end{bmatrix}}_{G_{R,q}\;(|R|\times 1)}
+\underbrace{\begin{bmatrix} G_{q,r_1} &amp; G_{q,r_2} &amp; \cdots &amp; G_{q,r_{|R|}} \end{bmatrix}}_{G_{q,R}\;(1\times |R|)},$$</div>
+<p>or written entry-by-entry for every pair of remaining free rows and columns $i, j \in R$:</p>
+<div class="note-equation">$$(G_{\mathrm{next}})_{i,j} = G_{i,j} - \frac{G_{i,q}\,G_{q,j}}{G_{qq}} \qquad \forall\, i, j \in R.$$</div>
+<p>Subtracting the rank-one outer product $\frac{G_{R,q}G_{q,R}}{G_{qq}}$ updates all $|R|^2$ remaining entries in $O(|F|^2)$ operations instead of a fresh $O(|F|^3)$ matrix inversion. Repeating this $O(|F|^2)$ downdate across all $d$ steps costs $O(d^3)$ total—which Part 3 shows how to precompute once for the entire layer via Cholesky factorization.</p>
+<h2 id="sources">Sources</h2>
+<ul class="note-sources">
+<li><a href="https://arxiv.org/abs/2210.17323">Frantar et al., GPTQ</a>, equations (1)–(3): reconstruction, compensated score and update, and inverse downdate.</li>
+<li><a href="https://arxiv.org/abs/2208.11580">Optimal Brain Compression</a>, the OBQ constrained quantization method.</li>
+<li><a href="https://github.com/IST-DASLab/gptq/blob/main/gptq.py">Authors' <code>gptq.py</code></a>, linear-input orientation and normalized Hessian accumulation.</li>
+<li>Hassibi, Stork, and Wolff, <a href="https://proceedings.neurips.cc/paper/1992/hash/303ed4c69846ab36c2904d3ba8573050-Abstract.html">Optimal Brain Surgeon and general network pruning</a>, the zero-target constrained update.</li>
+</ul>
+<nav class="post-nav" aria-label="Reading navigation"><a class="prev" href="compensate-the-layer.html"><span>Previous</span><span>GPTQ: the layer objective and compensation loop</span></a><a class="next" href="fixed-order-cholesky.html"><span>Next</span><span>GPTQ: fixed order, lazy batches, and Cholesky</span></a></nav>
+</article></div>
+<footer class="site-footer"><p>Copyright 2026 Neel Mishra</p><p>Built for GitHub Pages</p></footer>
+<script src="../../../script.js"></script><script src="../../../blog-posts.js?v=quant-plain-20261009"></script><script src="../../../blog.js?v=quant-plain-20261009"></script><script src="../../../code-highlight.js"></script>
+<script data-goatcounter="https://neelmishra.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+</body></html>

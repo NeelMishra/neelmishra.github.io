@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="A beginner-friendly guide to why every extra bit cuts quantization error by 4x, how TurboQuant compresses LLM KV caches to 3.5 bits, and why vector search needs zero indexing time.">
+<title>3. TurboQuant: theoretical limits, KV-cache compression, and vector search | Neel Mishra</title>
+<link rel="canonical" href="https://neelmishra.github.io/blog/quantization/turboquant/lower-bounds-and-kv-cache.html">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&amp;family=Playfair+Display:wght@400;500;600;700&amp;family=Syne:wght@600;700;800&amp;display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../../styles.css"><link rel="stylesheet" href="../../../blog.css"><link rel="stylesheet" href="../../../learning-notes.css?v=quant-plain-20261019"><link rel="stylesheet" href="../quantization.css?v=quant-plain-20261019">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script><script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script><script defer src="../../../learning-notes.js?v=quant-plain-20261019"></script>
+</head>
+<body>
+<header class="site-header"><a class="brand" href="../../../index.html">Neel Mishra</a><nav class="nav-links" aria-label="Primary"><a href="../../../index.html">Home</a><a href="../../../experience.html">Experience</a><a href="../../../projects.html">Projects</a><a class="active" href="../../../blog.html">Blog</a><a href="../../../index.html#contact">Contact</a></nav></header>
+<div class="blog-post-layout" data-mobile-sidebar><aside class="blog-sidebar"><nav class="blog-nav" aria-label="Blog explorer"></nav><div class="toc-section"><h4>Table of contents</h4><ul></ul></div></aside>
+<article class="blog-post-content learning-note">
+<a class="back-to-blog" href="../../../blog.html">&larr; All posts</a>
+<div class="post-series-nav"><a href="../../../blog.html">Quantization</a><span>&middot;</span><a href="index.html">TurboQuant</a><span>&middot; Part 3 of 3</span></div>
+<h1>3. TurboQuant: theoretical limits, KV-cache compression, and vector search</h1><p class="post-meta">October 2026 &middot; 5 min read</p>
+<p>In <a href="rotations-and-polarquant.html">Part 1</a> and <a href="qjl-and-inner-products.html">Part 2</a>, we saw how TurboQuant rotates a unit vector, rounds each coordinate with a fixed lookup table ($\mathrm{TurboQuant}_{\mathrm{mse}}$), and spends $1$ bit on the residual to keep dot products unbiased ($\mathrm{TurboQuant}_{\mathrm{prod}}$). Two practical questions remain: how close is TurboQuant to the best possible quantizer, and how does it work inside a real LLM KV cache or vector database?</p>
+
+<h2 id="four-x-rule">Why every extra bit cuts squared error by 4x</h2>
+<p>When we use $b$ bits per coordinate, our lookup table has $2^b$ buckets. Adding $1$ more bit doubles the number of buckets ($2^{b+1} = 2 \cdot 2^b$) and cuts the width of each bucket in half.</p>
+<p>Because rounding error is proportional to bucket width, cutting the bucket width by $2\times$ cuts the <strong>squared</strong> rounding error by $2^2 = 4\times$. Information theory (Shannon distortion-rate theory) proves that no quantizer of any kind &mdash; even an expensive multi-dimensional codebook &mdash; can beat this $1 / 4^b$ scaling on unit vectors:</p>
+<div class="note-equation">$$D_{\mathrm{mse}}^{\star}(b) \ge \frac{1}{4^b}, \qquad D_{\mathrm{prod}}^{\star}(b) \ge \frac{\lVert y \rVert_2^2}{d \cdot 4^b}.$$</div>
+<p>Comparing TurboQuant's actual error against $1 / 4^b$ shows that independent 1D lookup tables after a random rotation stay within a small constant factor ($1.45\times$ to $2.43\times$ for reconstruction) of the theoretical limit across all bit-widths:</p>
+
+<div class="note-table q-table"><table><caption>TurboQuant error versus the theoretical $1 / 4^b$ lower bound for a unit vector ($d$ coordinates, unit query $\lVert y \rVert_2 = 1$).</caption>
+<thead><tr><th scope="col">Bits ($b$)</th><th scope="col">Theoretical limit $1 / 4^b$</th><th scope="col">$\mathrm{TurboQuant}_{\mathrm{mse}}$ error</th><th scope="col">Ratio to limit</th><th scope="col">$d \cdot \mathrm{TurboQuant}_{\mathrm{prod}}$ error</th></tr></thead>
+<tbody>
+<tr><th scope="row">$1\text{ bit}$</th><td>$0.2500$</td><td>$0.3634$</td><td>$1.45\times$</td><td>$1.5708$ ($\pi / 2$)</td></tr>
+<tr><th scope="row">$2\text{ bits}$</th><td>$0.0625$</td><td>$0.1175$</td><td>$1.88\times$</td><td>$0.5708$</td></tr>
+<tr><th scope="row">$3\text{ bits}$</th><td>$0.0156$</td><td>$0.0345$</td><td>$2.21\times$</td><td>$0.1846$</td></tr>
+<tr><th scope="row">$4\text{ bits}$</th><td>$0.0039$</td><td>$0.0095$</td><td>$2.43\times$</td><td>$0.0542$</td></tr>
+</tbody></table></div>
+
+<h2 id="kv-cache">How TurboQuant compresses an LLM KV cache to 2.5 and 3.5 bits</h2>
+<p>In a Transformer such as <code>Llama-3.1-8B-Instruct</code>, each attention head has $d = 128$ channels. In practice, a few channels carry much larger values than the rest. Instead of rotating all $128$ channels together, TurboQuant splits each head into <strong>$32$ outlier channels</strong> and <strong>$96$ regular channels</strong> and gives the outlier channels $1$ extra bit:</p>
+<ul>
+<li><strong>$2.5$-bit recipe:</strong> quantize the $32$ outlier channels at $3$ bits and the $96$ regular channels at $2$ bits. The average codebook cost is $(32 \times 3 + 96 \times 2) / 128 = 2.25$ bits per channel. Storing two FP16 norms per $128$-channel block ($32 / 128 = 0.25$ bits per channel) brings the total to <strong>$2.5$ bits per channel</strong>.</li>
+<li><strong>$3.5$-bit recipe:</strong> quantize the $32$ outlier channels at $4$ bits and the $96$ regular channels at $3$ bits ($(32 \times 4 + 96 \times 3) / 128 = 3.25$ bits), plus $0.25$ bits for the norms, for a total of <strong>$3.5$ bits per channel</strong>.</li>
+</ul>
+
+<div class="note-table q-table"><table><caption>LongBench average score across 6 long-context tasks on <code>Llama-3.1-8B-Instruct</code> (from Table 1 of the TurboQuant paper).</caption>
+<thead><tr><th scope="col">Method</th><th scope="col">Effective bits per KV channel</th><th scope="col">LongBench average score</th></tr></thead>
+<tbody>
+<tr><th scope="row">Uncompressed FP16 baseline</th><td>$16.0\text{ bits}$</td><td>$50.06$</td></tr>
+<tr><th scope="row">KIVI ($2$-bit + group scales)</th><td>$2.6\text{ bits}$</td><td>$48.50$</td></tr>
+<tr><th scope="row">PolarQuant</th><td>$3.9\text{ bits}$</td><td>$49.78$</td></tr>
+<tr><th scope="row">$\mathrm{TurboQuant}$ ($2.5$-bit split)</th><td>$2.5\text{ bits}$</td><td>$49.44$</td></tr>
+<tr><th scope="row"><strong>$\mathrm{TurboQuant}$ ($3.5$-bit split)</strong></th><td><strong>$3.5\text{ bits}$</strong></td><td><strong>$50.06$ (matches FP16)</strong></td></tr>
+</tbody></table></div>
+
+<p>At $3.5$ bits per channel &mdash; more than a $4.5\times$ memory reduction over FP16 &mdash; TurboQuant matches the uncompressed model's LongBench score ($50.06$) and achieves $0.997$ needle-in-a-haystack recall up to $104\text{k}$ tokens.</p>
+
+<h2 id="vector-search">Why vector search needs zero indexing time</h2>
+<p>Traditional vector databases compress embeddings using <strong>Product Quantization (PQ)</strong>. Before PQ can compress a single vector, it must run $k$-means clustering across the database to train custom codebooks, which takes minutes to hours whenever new documents arrive.</p>
+<p>Because TurboQuant rotates every vector into the same known bell curve, its lookup table is fixed in advance. Indexing a new batch of vectors requires only a fast rotation and a table lookup &mdash; taking about $0.001\text{ seconds}$ instead of hundreds of seconds of $k$-means training, while beating PQ and RabitQ on top-$k$ recall at $2$ to $4$ bits per dimension.</p>
+
+<h2 id="summary">When to use each method</h2>
+<ul>
+<li><strong>Use $\mathrm{TurboQuant}_{\mathrm{mse}}$</strong> when you want to reconstruct the vector $\tilde{x}$ itself with minimum squared error.</li>
+<li><strong>Use $\mathrm{TurboQuant}_{\mathrm{prod}}$</strong> when compressed vectors are consumed by dot products $\langle y, \tilde{x} \rangle$ (attention scores in a KV cache or similarity scores in vector search) at $2$ to $4$ bits.</li>
+<li><strong>Use PolarQuant</strong> when you want an angle-based lookup table that avoids storing per-block scale factors and runs at $3.5\text{--}3.9$ bits per coordinate.</li>
+</ul>
+
+<nav class="post-nav" aria-label="Reading navigation"><a class="prev" href="qjl-and-inner-products.html"><span>Previous</span><span>2. TurboQuant: why rounding shrinks dot products, and how 1-bit QJL fixes it</span></a><a class="next" href="../gptq/index.html"><span>Next</span><span>GPTQ: quantize one column, then repair the rest</span></a></nav>
+</article></div>
+<footer class="site-footer"><p>Copyright 2026 Neel Mishra</p><p>Built for GitHub Pages</p></footer>
+<script src="../../../script.js"></script><script src="../../../blog-posts.js?v=quant-plain-20261009"></script><script src="../../../blog.js?v=quant-plain-20261009"></script><script src="../../../code-highlight.js"></script>
+<script data-goatcounter="https://neelmishra.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+</body></html>

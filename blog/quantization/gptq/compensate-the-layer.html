@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Understand GPTQ's layer objective: collect calibration inputs, round a weight column, and compensate with unfixed weights instead of rounding everything independently.">
+<title>GPTQ: the layer objective and compensation loop | Neel Mishra</title>
+<link rel="canonical" href="https://neelmishra.github.io/blog/quantization/gptq/compensate-the-layer.html">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&amp;family=Playfair+Display:wght@400;500;600;700&amp;family=Syne:wght@600;700;800&amp;display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../../styles.css"><link rel="stylesheet" href="../../../blog.css"><link rel="stylesheet" href="../../../learning-notes.css"><link rel="stylesheet" href="../quantization.css?v=quant-plain-20261009">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script><script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script><script defer src="../../../learning-notes.js"></script>
+</head>
+<body>
+<header class="site-header"><a class="brand" href="../../../index.html">Neel Mishra</a><nav class="nav-links" aria-label="Primary"><a href="../../../index.html">Home</a><a href="../../../experience.html">Experience</a><a href="../../../projects.html">Projects</a><a class="active" href="../../../blog.html">Blog</a><a href="../../../index.html#contact">Contact</a></nav></header>
+<div class="blog-post-layout" data-mobile-sidebar><aside class="blog-sidebar"><nav class="blog-nav" aria-label="Blog explorer"></nav><div class="toc-section"><h4>Table of contents</h4><ul></ul></div></aside>
+<article class="blog-post-content learning-note">
+<a class="back-to-blog" href="../../../blog.html">&larr; All posts</a>
+<div class="post-series-nav"><a href="../../../blog.html">Quantization</a><span>&middot;</span><a href="index.html">GPTQ</a><span>&middot; Part 1</span></div>
+<h1>GPTQ: the layer objective and compensation loop</h1><p class="post-meta">October 2026 &middot; 3 min read</p>
+
+<h2 id="scale">Quantization grid vs. layer compensation</h2>
+<p>A $b$-bit quantizer with scale $s$ and zero-point $z$ maps a floating-point weight $w_q$ onto a discrete grid:</p>
+<div class="note-equation">$$\operatorname{quant}(w_q) = s \cdot \Bigl(\operatorname{clip}\bigl(\lfloor w_q / s \rceil + z,\, 0,\, 2^b - 1\bigr) - z\Bigr).$$</div>
+<p>Round-to-nearest applies $\operatorname{quant}(\cdot)$ independently to every weight (using per-row or per-<code>groupsize</code> parameters $s, z$). GPTQ uses the same grid, but after rounding $w_q \to \operatorname{quant}(w_q)$, it adjusts the remaining unquantized weights so the layer output changes as little as possible. Note that <code>groupsize</code> (columns sharing $s, z$) is independent of <code>blocksize</code> (columns batched together for solver updates).</p>
+
+<h2 id="compensate">The layer output objective and its Hessian</h2>
+<p>For one output channel $w \in \mathbb{R}^d$ and calibration activations $A \in \mathbb{R}^{n \times d}$ (or $X = A^{\mathsf T} \in \mathbb{R}^{d \times n}$ in the paper&rsquo;s column-sample convention), the original output across $n$ tokens is $y = Aw^{(0)}$. Rounding coordinate $q$ to $\operatorname{quant}(w_q)$ without touching other weights shifts the output by:</p>
+<div class="note-equation">$$\Delta y = \bigl(\operatorname{quant}(w_q) - w_q\bigr) A_{:,q} = -a A_{:,q}, \qquad a = w_q - \operatorname{quant}(w_q).$$</div>
+<p>Let $\delta \in \mathbb{R}^d$ be the weight update on the remaining free coordinates $F$, holding $\delta_q = \operatorname{quant}(w_q) - w_q = -a$ fixed and keeping already-quantized coordinates at zero change. Expanding the squared output error $E(\delta) = \lVert A\delta\rVert_2^2$ and differentiating twice with respect to $\delta$ gives the $d \times d$ <strong>Hessian matrix</strong> $H$:</p>
+<div class="note-equation">$$E(\delta) = \lVert A\delta\rVert_2^2 = \delta^{\mathsf T}(A^{\mathsf T}A)\delta, \qquad \nabla_\delta E(\delta) = 2A^{\mathsf T}A\delta, \qquad H = \nabla_\delta^2 E(\delta) = 2A^{\mathsf T}A.$$</div>
+<p>In both PyTorch&rsquo;s row-sample layout ($Y = AW^{\mathsf T}$) and the paper&rsquo;s column-sample layout ($WX = WA^{\mathsf T} = Y^{\mathsf T}$), the Hessian is the same $d \times d$ input-feature correlation matrix (<mark>depending only on the calibration inputs, never on the weights of a specific row</mark>):</p>
+<div class="note-equation">$$WX = WA^{\mathsf T} = Y^{\mathsf T}, \qquad H = 2A^{\mathsf T}A = 2XX^{\mathsf T} \in \mathbb{R}^{d \times d}, \qquad H_{ij} = 2\sum_{s=1}^{n} A_{s,i} A_{s,j}.$$</div>
+<p>Because $E(\delta) = \tfrac{1}{2}\delta^{\mathsf T} H \delta$, GPTQ&rsquo;s compensation step on the free coordinates $F$ is the constrained quadratic minimization:</p>
+<div class="note-equation">$$\min_{\delta_F:\,e_q^{\mathsf T}\delta_F + a = 0}\;\frac{1}{2}\delta_F^{\mathsf T} H_F \delta_F = \min_{\delta_F:\,\delta_q = \operatorname{quant}(w_q) - w_q}\;\lVert A_F\delta_F\rVert_2^2,$$</div>
+<p>whose closed-form Lagrangian solution $\delta_F = -\frac{a}{(G_F)_{qq}}(G_F)_{:,q}$ (with $G_F = H_F^{-1}$) is derived in <a href="hessian-and-the-update.html#obs">Part 2</a>.</p>
+
+<h2 id="lineage">OBQ vs. GPTQ: why fixed column order matters</h2>
+<p>Optimal Brain Quantization (OBQ) greedily selects whichever remaining weight $q \in F$ in a row incurs the smallest compensated error, so each output row quantizes columns in a different order and requires its own active inverse $G_F = H_F^{-1}$. GPTQ quantizes all output rows in the <strong>same fixed column order</strong>: because every output row receives the same calibration input matrix $A$, all rows share the same free set $F$, the same Hessian $H = 2A^{\mathsf T}A$, and one inverse-Cholesky factorization (<a href="fixed-order-cholesky.html#order">Part 3</a>).</p>
+
+<h2 id="loop">The GPTQ loop</h2>
+<ol>
+<li><strong>Collect calibration inputs $A \in \mathbb{R}^{n \times d}$</strong> from a forward pass on representative tokens.</li>
+<li><strong>Factor the shared damped inverse Hessian</strong> $U^{\mathsf T}U = G = (H + \lambda I_d)^{-1}$ once for the layer.</li>
+<li><strong>Round column $q$:</strong> set $\widehat W_{:,q} = \operatorname{quant}(W_{:,q})$ across all $m$ output rows using the current compensated weights.</li>
+<li><strong>Compensate remaining columns:</strong> update unquantized columns in the current block using the shared direction from $U$ to minimize $\lVert A_F\delta_F \rVert_2^2$.</li>
+<li><strong>Advance across blocks:</strong> apply deferred outer updates at each block boundary until all $d$ columns are quantized.</li>
+</ol>
+<p>In <a href="hessian-and-the-update.html#example">Part 2&rsquo;s 3-weight check</a>, rounding $w_1 = -0.85 \to -1$ alone gives $\lVert A\delta \rVert_2^2 = 0.05265$; compensating the other two weights drops the error to $0.003090$.</p>
+
+<details class="note-check"><summary>Does calibration retrain the model?</summary><p>No. GPTQ solves a local layer-output least-squares problem without backpropagation or gradient descent on the training loss.</p></details>
+
+<h2 id="sources">Sources</h2>
+<ul class="note-sources">
+<li><a href="https://arxiv.org/abs/2210.17323">Frantar et al., GPTQ</a> &mdash; layer reconstruction objective and fixed-order blocked algorithm.</li>
+<li><a href="https://arxiv.org/abs/2208.11580">Frantar, Singh, and Alistarh, Optimal Brain Compression</a> &mdash; greedy OBQ and compensated quantization.</li>
+<li><a href="https://github.com/IST-DASLab/gptq/blob/main/gptq.py">Authors&rsquo; <code>gptq.py</code></a> &mdash; <code>add_batch</code> and <code>fasterquant</code>.</li>
+<li>Hassibi, Stork, and Wolff, <a href="https://proceedings.neurips.cc/paper/1992/hash/303ed4c69846ab36c2904d3ba8573050-Abstract.html">Optimal Brain Surgeon</a> &mdash; the zero-target pruning special case.</li>
+</ul>
+<nav class="post-nav" aria-label="Reading navigation"><a class="prev" href="index.html"><span>Previous</span><span>GPTQ: quantize the layer, then compensate</span></a><a class="next" href="hessian-and-the-update.html"><span>Next</span><span>GPTQ: derive and check the Hessian update</span></a></nav>
+</article></div>
+<footer class="site-footer"><p>Copyright 2026 Neel Mishra</p><p>Built for GitHub Pages</p></footer>
+<script src="../../../script.js"></script><script src="../../../blog-posts.js?v=quant-plain-20261009"></script><script src="../../../blog.js?v=quant-plain-20261009"></script><script src="../../../code-highlight.js"></script>
+<script data-goatcounter="https://neelmishra.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+</body></html>
